@@ -1,0 +1,156 @@
+﻿@page "/"
+@using System.IO
+@using Microsoft.Maui.Media
+@using Microsoft.Maui.Storage
+@inject Recepcion.Services.OcrService ServicioOcr
+
+<div class="container mt-4 mb-5 text-center">
+    <h3 class="mb-4">Escáner de Recepción</h3>
+
+    <button class="btn btn-primary mb-4 btn-lg shadow-sm" style="border-radius: 12px; width: 80%; max-width: 400px;" @onclick="EscanearYProcesar" disabled="@procesando">
+        📸 Escanear INE
+    </button>
+
+    @if (!string.IsNullOrEmpty(mensajeEstado) && datosProcesados == null)
+    {
+        <div class="alert alert-info mt-3 shadow-sm mx-auto" style="border-radius: 10px; max-width: 600px;">
+            <div class="spinner-border spinner-border-sm me-2" role="status" style="display: @(procesando ? "inline-block" : "none")"></div>
+            @mensajeEstado
+        </div>
+    }
+
+    @if (datosProcesados != null)
+    {
+        <div class="card p-4 shadow-sm border-0 mb-4 animate__animated animate__fadeIn mx-auto" style="border-radius: 15px; background-color: #f8f9fa; max-width: 800px; text-align: left;">
+            <h4 class="mb-4" style="color: #2c3e50; font-weight: 600;">Datos Extraídos</h4>
+
+            <div class="row">
+                <div class="col-md-8 mb-3">
+                    <label class="form-label fw-bold text-secondary">Nombre Completo</label>
+                    <input type="text" class="form-control form-control-lg border-0 shadow-sm" @bind="datosProcesados.NombreCompleto" />
+                </div>
+                <div class="col-md-4 mb-3">
+                    <label class="form-label fw-bold text-secondary">CURP</label>
+                    <input type="text" class="form-control form-control-lg border-0 shadow-sm" @bind="datosProcesados.Curp" />
+                </div>
+            </div>
+
+            <div class="row">
+                <div class="col-md-6 mb-3">
+                    <label class="form-label fw-bold text-secondary">Fecha de Nacimiento</label>
+                    <input type="text" class="form-control border-0 shadow-sm" @bind="datosProcesados.FechaNacimiento" />
+                </div>
+                <div class="col-md-6 mb-3">
+                    <label class="form-label fw-bold text-secondary">Sexo</label>
+                    <select class="form-select border-0 shadow-sm" @bind="datosProcesados.Sexo">
+                        <option value="">Seleccione...</option>
+                        <option value="Hombre">Hombre</option>
+                        <option value="Mujer">Mujer</option>
+                        <option value="No definido">No definido</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="mb-3">
+                <label class="form-label fw-bold text-secondary">Dirección Completa</label>
+                <textarea class="form-control border-0 shadow-sm" rows="3" @bind="datosProcesados.Domicilio"></textarea>
+            </div>
+            
+            <div class="text-end mt-3">
+                <button class="btn btn-success px-4" style="border-radius: 8px;" @onclick="LimpiarFormulario">✔️ Validar y Capturar Otro</button>
+            </div>
+        </div>
+    }
+</div>
+
+@code {
+    private Recepcion.Services.DatosIne? datosProcesados;
+    private string mensajeEstado = "Esperando captura...";
+    private bool procesando = false;
+
+    private async Task EscanearYProcesar()
+    {
+        datosProcesados = null;
+        procesando = true;
+        mensajeEstado = "Abriendo cámara nativa...";
+        StateHasChanged();
+        await Task.Delay(50);
+
+        try
+        {
+            // 1. ABRIR CÁMARA
+            FileResult? foto = await MainThread.InvokeOnMainThreadAsync(async () =>
+            {
+                var status = await Permissions.CheckStatusAsync<Permissions.Camera>();
+                if (status != PermissionStatus.Granted) status = await Permissions.RequestAsync<Permissions.Camera>();
+                
+                if (status == PermissionStatus.Granted && MediaPicker.Default.IsCaptureSupported)
+                {
+                    return await MediaPicker.Default.CapturePhotoAsync();
+                }
+                return null;
+            });
+
+            if (foto == null)
+            {
+                mensajeEstado = "Captura cancelada.";
+                procesando = false;
+                StateHasChanged();
+                return;
+            }
+
+            // 2. CONVERTIR FOTO A BYTES PARA GOOGLE ML KIT
+            mensajeEstado = "Analizando imagen con IA...";
+            StateHasChanged();
+            
+            byte[] bytesImagen;
+            using (Stream stream = await foto.OpenReadAsync())
+            using (MemoryStream memoryStream = new MemoryStream())
+            {
+                await stream.CopyToAsync(memoryStream);
+                bytesImagen = memoryStream.ToArray(); 
+            }
+
+            // 3. AISLAR TRABAJO PESADO EN HILO DE FONDO
+            await Task.Run(async () =>
+            {
+                try
+                {
+                    // Se lo mandamos directo al motor nativo
+                    var resultado = await ServicioOcr.ExtraerDatosDesdeImagen(bytesImagen);
+                    
+                    // Sincronizamos con la pantalla
+                    await InvokeAsync(() =>
+                    {
+                        datosProcesados = resultado;
+                        mensajeEstado = "¡Extracción completada!";
+                        procesando = false;
+                        StateHasChanged();
+                    });
+                }
+                catch (Exception exOcr)
+                {
+                    await InvokeAsync(() =>
+                    {
+                        mensajeEstado = $"Error IA: {exOcr.Message}";
+                        procesando = false;
+                        StateHasChanged();
+                    });
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            mensajeEstado = $"Error sistema: {ex.Message}";
+            procesando = false;
+            StateHasChanged();
+        }
+    }
+
+    private void LimpiarFormulario()
+    {
+        datosProcesados = null;
+        mensajeEstado = "Esperando nueva captura...";
+        StateHasChanged();
+    }
+}
